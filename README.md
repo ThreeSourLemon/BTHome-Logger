@@ -1,5 +1,12 @@
 # BTHome Logger
 
+[![Build](https://github.com/steanlab/BTHome-Logger/actions/workflows/android.yml/badge.svg)](https://github.com/steanlab/BTHome-Logger/actions)
+![Platform](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)
+![BTHome](https://img.shields.io/badge/BTHome-v1%20%2B%20v2%20(unencrypted)-0082FC?logo=bluetooth&logoColor=white)
+![Sensor](https://img.shields.io/badge/Sensor-Xiaomi%20LYWSD03MMC%20%2B%20PVVX-orange)
+![Local](https://img.shields.io/badge/Cloud-none-success)
+![Status](https://img.shields.io/badge/Status-experimental-yellow)
+
 **BTHome Logger** is a lightweight Android application for receiving and
 displaying live data from Bluetooth Low Energy (BLE) sensors that broadcast
 **unencrypted BTHome v1 or BTHome v2** advertisements.
