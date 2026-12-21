@@ -246,14 +246,13 @@ class MainActivity : ComponentActivity() {
         scanStartInProgress = true
         try {
             stopBleScan()
-            val filters = listOf(
-                ScanFilter.Builder().setServiceUuid(bthomeV1Uuid).build(),
-                ScanFilter.Builder().setServiceUuid(bthomeV2Uuid).build()
-            )
+            // BTHome v1/v2 identifiers are carried in Service Data.
+            // Do not use setServiceUuid() here: it filters out valid BTHome advertisements.
+            // Keep discovery unfiltered and identify BTHome packets in onScanResult().
             val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
-            scanner.startScan(filters, settings, scanCallback)
+            scanner.startScan(null, settings, scanCallback)
             isScanning = true
             scanRetryDelayMs = 5_000L
             scanStatus = "Scanning for BTHome v1/v2 sensors. Selected: ${selectedMacs.size}."
