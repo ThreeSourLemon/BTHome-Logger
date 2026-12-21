@@ -4,8 +4,14 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanFilter
+import android.os.Handler
+import android.os.Looper
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.SharedPreferences
@@ -30,6 +36,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -42,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,24 +75,38 @@ data class DiscoveredSensor(
     val bthomeVersion: Int
 )
 
+data class SensorReading(
+    val mac: String,
+    val name: String,
+    val temperature: Float? = null,
+    val humidity: Float? = null,
+    val battery: Int? = null,
+    val voltage: Float? = null,
+    val rssi: Int = 0,
+    val payloadHex: String = "Waiting for data…",
+    val diagnostic: String = "",
+    val lastSeen: Long = 0L
+)
+
 class MainActivity : ComponentActivity() {
 
-    private var temperature by mutableStateOf<Float?>(null)
-    private var humidity by mutableStateOf<Float?>(null)
-    private var battery by mutableStateOf<Int?>(null)
-    private var voltage by mutableStateOf<Float?>(null)
+    private val selectedMacs = mutableStateListOf<String>()
+    private val sensorReadings = mutableStateMapOf<String, SensorReading>()
 
-    private var selectedMac by mutableStateOf<String?>(null)
-    private var selectedName by mutableStateOf<String?>(null)
-
-    private var rssi by mutableIntStateOf(0)
     private var scanStatus by mutableStateOf("Preparing Bluetooth scan…")
     private var isScanning by mutableStateOf(false)
-
     private var lastPayloadHex by mutableStateOf("No BTHome packet received yet.")
     private var diagnosticText by mutableStateOf("")
 
     private val discoveredSensors = mutableStateListOf<DiscoveredSensor>()
+    private val scanHandler = Handler(Looper.getMainLooper())
+    private var scanRetryDelayMs = 5_000L
+    private var scanStartInProgress = false
+    private var retryScheduled = false
+    private val retryScanRunnable = Runnable {
+        retryScheduled = false
+        startBleScan()
+    }
 
     private val bthomeV1Uuid =
         ParcelUuid.fromString("0000181C-0000-1000-8000-00805F9B34FB")
@@ -108,13 +130,22 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         preferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        selectedMac = preferences.getString(KEY_SELECTED_MAC, null)
-        selectedName = preferences.getString(KEY_SELECTED_NAME, null)
+        selectedMacs.addAll(
+            preferences.getStringSet(KEY_SELECTED_MACS, emptySet())
+                ?.map { it.uppercase(Locale.ROOT) }
+                .orEmpty()
+        )
 
         val bluetoothManager =
             getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
 
         bluetoothAdapter = bluetoothManager.adapter
+        ContextCompat.registerReceiver(
+            this,
+            bluetoothStateReceiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         setContent {
             MaterialTheme {
@@ -124,23 +155,11 @@ class MainActivity : ComponentActivity() {
                 ) {
                     LoggerScreen(
                         status = scanStatus,
-                        selectedMac = selectedMac,
-                        selectedName = selectedName,
+                        selectedMacs = selectedMacs,
+                        readings = sensorReadings,
                         sensors = discoveredSensors,
-                        temperature = temperature,
-                        humidity = humidity,
-                        battery = battery,
-                        voltage = voltage,
-                        rssi = rssi,
                         isScanning = isScanning,
-                        payloadHex = lastPayloadHex,
-                        diagnosticText = diagnosticText,
-                        onSelectSensor = { sensor ->
-                            selectSensor(sensor)
-                        },
-                        onChangeSensor = {
-                            clearSelectedSensor()
-                        }
+                        onToggleSensor = { sensor -> toggleSensor(sensor) }
                     )
                 }
             }
@@ -150,8 +169,26 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        scanHandler.removeCallbacks(retryScanRunnable)
         stopBleScan()
+        unregisterReceiver(bluetoothStateReceiver)
         super.onDestroy()
+    }
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_ON -> {
+                    scanStatus = "Bluetooth is ready. Restarting BLE scan…"
+                    scheduleScanRetry()
+                }
+                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                    stopBleScan()
+                    scanStatus = "Bluetooth is turned off."
+                }
+            }
+        }
     }
 
     private fun requiredPermissions(): Array<String> {
@@ -185,46 +222,68 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("MissingPermission")
     private fun startBleScan() {
-        val adapter = bluetoothAdapter
+        if (scanStartInProgress || isScanning) return
+        if (!hasRequiredPermissions()) return
 
+        val adapter = bluetoothAdapter
         if (adapter == null) {
             scanStatus = "This device does not support Bluetooth."
             return
         }
-
         if (!adapter.isEnabled) {
             scanStatus = "Bluetooth is turned off. Please enable it."
+            isScanning = false
             return
         }
 
         val scanner = adapter.bluetoothLeScanner
-
         if (scanner == null) {
-            scanStatus = "BLE scanner is unavailable."
+            scanStatus = "BLE scanner is unavailable. Retrying…"
+            scheduleScanRetry()
             return
         }
 
-        stopBleScan()
-
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-
-        isScanning = true
-
-        scanStatus = if (selectedMac == null) {
-            "Scanning for unencrypted BTHome v1 and v2 sensors. Select one."
-        } else {
-            "Looking for selected sensor: $selectedMac"
+        scanStartInProgress = true
+        try {
+            stopBleScan()
+            val filters = listOf(
+                ScanFilter.Builder().setServiceUuid(bthomeV1Uuid).build(),
+                ScanFilter.Builder().setServiceUuid(bthomeV2Uuid).build()
+            )
+            val settings = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+                .build()
+            scanner.startScan(filters, settings, scanCallback)
+            isScanning = true
+            scanRetryDelayMs = 5_000L
+            scanStatus = "Scanning for BTHome v1/v2 sensors. Selected: ${selectedMacs.size}."
+        } catch (exception: SecurityException) {
+            isScanning = false
+            scanStatus = "Bluetooth permission error: ${exception.message}"
+        } catch (exception: RuntimeException) {
+            isScanning = false
+            scanStatus = "Could not start BLE scan: ${exception.message}. Retrying…"
+            scheduleScanRetry()
+        } finally {
+            scanStartInProgress = false
         }
-
-        scanner.startScan(null, settings, scanCallback)
     }
 
     @SuppressLint("MissingPermission")
     private fun stopBleScan() {
-        bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback)
+        try {
+            bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback)
+        } catch (_: Exception) {
+            // Scanner may already be stopped or Bluetooth may have been disabled.
+        }
         isScanning = false
+    }
+
+    private fun scheduleScanRetry() {
+        if (retryScheduled || isFinishing || isDestroyed) return
+        retryScheduled = true
+        scanHandler.postDelayed(retryScanRunnable, scanRetryDelayMs)
+        scanRetryDelayMs = (scanRetryDelayMs * 2).coerceAtMost(60_000L)
     }
 
     private val scanCallback = object : ScanCallback() {
@@ -276,15 +335,8 @@ class MainActivity : ComponentActivity() {
                 )
             )
 
-            val chosenMac = selectedMac
-
-            if (chosenMac == null) {
-                scanStatus =
-                    "Found ${discoveredSensors.size} unencrypted BTHome sensor(s). Select one."
-                return
-            }
-
-            if (!mac.equals(chosenMac, ignoreCase = true)) {
+            if (!selectedMacs.any { it.equals(mac, ignoreCase = true) }) {
+                scanStatus = "Found ${discoveredSensors.size} BTHome sensor(s); ${selectedMacs.size} selected."
                 return
             }
 
@@ -299,8 +351,8 @@ class MainActivity : ComponentActivity() {
 
         override fun onScanFailed(errorCode: Int) {
             isScanning = false
-            scanStatus =
-                "BLE scan failed: ${scanErrorName(errorCode)} ($errorCode)"
+            scanStatus = "BLE scan failed: ${scanErrorName(errorCode)} ($errorCode). Retrying…"
+            scheduleScanRetry()
         }
     }
 
@@ -323,47 +375,45 @@ class MainActivity : ComponentActivity() {
         discoveredSensors.addAll(sortedSensors)
     }
 
-    private fun selectSensor(sensor: DiscoveredSensor) {
-        selectedMac = sensor.mac
-        selectedName = sensor.name
-
+    private fun toggleSensor(sensor: DiscoveredSensor) {
+        val mac = sensor.mac.uppercase(Locale.ROOT)
+        if (selectedMacs.any { it.equals(mac, ignoreCase = true) }) {
+            selectedMacs.removeAll { it.equals(mac, ignoreCase = true) }
+            sensorReadings.remove(mac)
+        } else {
+            selectedMacs.add(mac)
+            sensorReadings[mac] = SensorReading(mac = mac, name = sensor.name)
+        }
         preferences.edit()
-            .putString(KEY_SELECTED_MAC, sensor.mac)
-            .putString(KEY_SELECTED_NAME, sensor.name)
+            .putStringSet(KEY_SELECTED_MACS, selectedMacs.toSet())
             .apply()
-
-        temperature = null
-        humidity = null
-        battery = null
-        voltage = null
-        rssi = 0
-
-        lastPayloadHex = "Waiting for unencrypted BTHome data…"
-        diagnosticText = ""
-
-        scanStatus = "Selected: ${sensor.name} (${sensor.mac})"
+        scanStatus = "Monitoring ${selectedMacs.size} selected sensor(s)."
+        updateWidgetForAllSelected()
     }
 
-    private fun clearSelectedSensor() {
-        preferences.edit()
-            .remove(KEY_SELECTED_MAC)
-            .remove(KEY_SELECTED_NAME)
-            .apply()
-
-        selectedMac = null
-        selectedName = null
-
-        temperature = null
-        humidity = null
-        battery = null
-        voltage = null
-        rssi = 0
-
-        lastPayloadHex = "No BTHome packet received yet."
-        diagnosticText = ""
-
-        scanStatus =
-            "Scanning for unencrypted BTHome v1 and v2 sensors. Select one."
+    private fun updateWidgetForAllSelected() {
+        val widgetPreferences = getSharedPreferences(WIDGET_PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = widgetPreferences.edit()
+        listOf("first", "second").forEach { prefix ->
+            editor.remove("${prefix}_name").remove("${prefix}_mac")
+                .remove("${prefix}_temperature").remove("${prefix}_humidity")
+                .remove("${prefix}_voltage").remove("${prefix}_battery")
+                .remove("${prefix}_rssi").remove("${prefix}_last_seen")
+        }
+        selectedMacs.take(2).forEachIndexed { index, mac ->
+            val reading = sensorReadings[mac] ?: return@forEachIndexed
+            val prefix = if (index == 0) "first" else "second"
+            editor.putString("${prefix}_name", reading.name)
+                .putString("${prefix}_mac", reading.mac)
+                .putFloat("${prefix}_temperature", reading.temperature ?: 0f)
+                .putFloat("${prefix}_humidity", reading.humidity ?: 0f)
+                .putFloat("${prefix}_voltage", reading.voltage ?: 0f)
+                .putInt("${prefix}_battery", reading.battery ?: 0)
+                .putInt("${prefix}_rssi", reading.rssi)
+                .putLong("${prefix}_last_seen", reading.lastSeen)
+        }
+        editor.apply()
+        CoroutineScope(Dispatchers.IO).launch { Bt2hWidget().updateAll(this@MainActivity) }
     }
 
     private fun scanErrorName(errorCode: Int): String {
@@ -663,12 +713,19 @@ class MainActivity : ComponentActivity() {
         unknownObjectId: Int?,
         parserDiagnostic: String?
     ) {
-        rssi = signalStrength
-
-        parsedTemperature?.let { temperature = it }
-        parsedHumidity?.let { humidity = it }
-        parsedBattery?.let { battery = it }
-        parsedVoltage?.let { voltage = it }
+        val previous = sensorReadings[macAddress] ?: SensorReading(macAddress, sensorName)
+        val updated = previous.copy(
+            name = sensorName,
+            temperature = parsedTemperature ?: previous.temperature,
+            humidity = parsedHumidity ?: previous.humidity,
+            battery = parsedBattery ?: previous.battery,
+            voltage = parsedVoltage ?: previous.voltage,
+            rssi = signalStrength,
+            payloadHex = payloadHex,
+            lastSeen = System.currentTimeMillis()
+        )
+        sensorReadings[macAddress.uppercase(Locale.ROOT)] = updated
+        lastPayloadHex = payloadHex
 
         val hasSupportedReading =
             parsedTemperature != null ||
@@ -689,12 +746,11 @@ class MainActivity : ComponentActivity() {
                     "Unencrypted BTHome v$bthomeVersion decoded successfully."
             }
 
-            scanStatus = "Fresh data received from selected sensor."
+            val packetDiagnostic = diagnosticText
+            sensorReadings[macAddress.uppercase(Locale.ROOT)] = updated.copy(diagnostic = packetDiagnostic)
+            scanStatus = "Fresh data received from $sensorName ($macAddress)."
 
-            saveWidgetDataAndRefresh(
-                sensorName = sensorName,
-                macAddress = macAddress
-            )
+            saveWidgetDataAndRefresh(updated.copy(diagnostic = packetDiagnostic))
 
             logToFile(
                 bthomeVersion = bthomeVersion,
@@ -752,50 +808,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun saveWidgetDataAndRefresh(
-        sensorName: String,
-        macAddress: String
-    ) {
-        val widgetPreferences = getSharedPreferences(
-            WIDGET_PREFS_NAME,
-            Context.MODE_PRIVATE
-        )
-
-        val firstMac = widgetPreferences.getString(
-            "first_mac",
-            ""
-        ) ?: ""
-
-        val secondMac = widgetPreferences.getString(
-            "second_mac",
-            ""
-        ) ?: ""
-
+    private fun saveWidgetDataAndRefresh(reading: SensorReading) {
+        val widgetPreferences = getSharedPreferences(WIDGET_PREFS_NAME, Context.MODE_PRIVATE)
+        val currentFirst = widgetPreferences.getString("first_mac", "") ?: ""
+        val currentSecond = widgetPreferences.getString("second_mac", "") ?: ""
         val prefix = when {
-            firstMac.isEmpty() || firstMac.equals(macAddress, ignoreCase = true) ->
-                "first"
-
-            secondMac.isEmpty() || secondMac.equals(macAddress, ignoreCase = true) ->
-                "second"
-
-            else ->
-                "second"
+            currentFirst.equals(reading.mac, true) -> "first"
+            currentSecond.equals(reading.mac, true) -> "second"
+            currentFirst.isBlank() -> "first"
+            currentSecond.isBlank() -> "second"
+            else -> null
         }
-
-        widgetPreferences.edit()
-            .putString("${prefix}_name", sensorName)
-            .putString("${prefix}_mac", macAddress)
-            .putFloat("${prefix}_temperature", temperature ?: 0f)
-            .putFloat("${prefix}_humidity", humidity ?: 0f)
-            .putFloat("${prefix}_voltage", voltage ?: 0f)
-            .putInt("${prefix}_battery", battery ?: 0)
-            .putInt("${prefix}_rssi", rssi)
-            .putLong("${prefix}_last_seen", System.currentTimeMillis())
-            .apply()
-
-        CoroutineScope(Dispatchers.IO).launch {
-            Bt2hWidget().updateAll(this@MainActivity)
+        if (prefix != null) {
+            widgetPreferences.edit()
+                .putString("${prefix}_name", reading.name)
+                .putString("${prefix}_mac", reading.mac)
+                .putFloat("${prefix}_temperature", reading.temperature ?: 0f)
+                .putFloat("${prefix}_humidity", reading.humidity ?: 0f)
+                .putFloat("${prefix}_voltage", reading.voltage ?: 0f)
+                .putInt("${prefix}_battery", reading.battery ?: 0)
+                .putInt("${prefix}_rssi", reading.rssi)
+                .putLong("${prefix}_last_seen", reading.lastSeen)
+                .apply()
         }
+        CoroutineScope(Dispatchers.IO).launch { Bt2hWidget().updateAll(this@MainActivity) }
     }
 
     private fun logToFile(
@@ -853,8 +889,7 @@ class MainActivity : ComponentActivity() {
         private const val LOG_TAG = "BTHomeLogger"
 
         private const val PREFS_NAME = "bthome_logger_settings"
-        private const val KEY_SELECTED_MAC = "selected_sensor_mac"
-        private const val KEY_SELECTED_NAME = "selected_sensor_name"
+        private const val KEY_SELECTED_MACS = "selected_sensor_macs"
 
         private const val WIDGET_PREFS_NAME = "bthome_widget_data"
     }
@@ -863,242 +898,73 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun LoggerScreen(
     status: String,
-    selectedMac: String?,
-    selectedName: String?,
+    selectedMacs: List<String>,
+    readings: Map<String, SensorReading>,
     sensors: List<DiscoveredSensor>,
-    temperature: Float?,
-    humidity: Float?,
-    battery: Int?,
-    voltage: Float?,
-    rssi: Int,
     isScanning: Boolean,
-    payloadHex: String,
-    diagnosticText: String,
-    onSelectSensor: (DiscoveredSensor) -> Unit,
-    onChangeSensor: () -> Unit
+    onToggleSensor: (DiscoveredSensor) -> Unit
 ) {
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
+        modifier = Modifier.fillMaxSize().padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(modifier = Modifier.height(20.dp))
-
-        Text(
-            text = "BTHome Logger",
-            fontSize = 28.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Text(
-            text = status,
-            fontSize = 16.sp,
-            color = Color.Gray
-        )
-
-        Spacer(modifier = Modifier.height(20.dp))
-
-        if (selectedMac == null) {
-            SensorSelectionScreen(
-                sensors = sensors,
-                isScanning = isScanning,
-                onSelectSensor = onSelectSensor
-            )
-        } else {
-            SelectedSensorScreen(
-                selectedName = selectedName ?: "BTHome sensor",
-                selectedMac = selectedMac,
-                temperature = temperature,
-                humidity = humidity,
-                battery = battery,
-                voltage = voltage,
-                rssi = rssi,
-                payloadHex = payloadHex,
-                diagnosticText = diagnosticText,
-                onChangeSensor = onChangeSensor
-            )
-        }
-    }
-}
-
-@Composable
-private fun SensorSelectionScreen(
-    sensors: List<DiscoveredSensor>,
-    isScanning: Boolean,
-    onSelectSensor: (DiscoveredSensor) -> Unit
-) {
-    if (isScanning) {
-        CircularProgressIndicator(
-            modifier = Modifier.size(36.dp)
-        )
-
-        Spacer(modifier = Modifier.height(16.dp))
-    }
-
-    Text(
-        text = "Choose an unencrypted BTHome sensor",
-        fontSize = 20.sp,
-        fontWeight = FontWeight.Medium
-    )
-
-    Spacer(modifier = Modifier.height(12.dp))
-
-    if (sensors.isEmpty()) {
-        Text(
-            text = "No unencrypted BTHome v1 or v2 transmitters found yet.",
-            color = Color.Gray
-        )
-
-        return
-    }
-
-    LazyColumn(modifier = Modifier.fillMaxWidth()) {
-        items(
-            items = sensors,
-            key = { sensor -> sensor.mac }
-        ) { sensor ->
-            ListItem(
-                headlineContent = {
-                    Text(sensor.name)
-                },
-                supportingContent = {
-                    Text(
-                        "BTHome v${sensor.bthomeVersion}  •  " +
-                                "${sensor.mac}  •  ${sensor.rssi} dBm"
+        Text("BTHome Logger", fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        Text(status, fontSize = 14.sp, color = Color.Gray)
+        Spacer(Modifier.height(12.dp))
+        if (isScanning) CircularProgressIndicator(modifier = Modifier.size(28.dp))
+        Text("Discovered devices · Select multiple sensors", fontSize = 18.sp, fontWeight = FontWeight.Medium)
+        Text("Selected: ${selectedMacs.size}", color = Color.Gray)
+        LazyColumn(modifier = Modifier.fillMaxSize()) {
+            items(sensors, key = { it.mac }) { sensor ->
+                val selected = selectedMacs.any { it.equals(sensor.mac, true) }
+                Column {
+                    ListItem(
+                        leadingContent = {
+                            Checkbox(checked = selected, onCheckedChange = { onToggleSensor(sensor) })
+                        },
+                        headlineContent = { Text(sensor.name) },
+                        supportingContent = {
+                            val reading = readings[sensor.mac.uppercase(Locale.ROOT)]
+                            val values = if (reading == null || reading.lastSeen == 0L) {
+                                "Waiting for data"
+                            } else {
+                                "${reading.temperature?.let { "%.1f°C".format(it) } ?: "—"} · " +
+                                    "${reading.humidity?.let { "%.1f%%".format(it) } ?: "—"} · " +
+                                    "${reading.battery?.let { "$it%" } ?: "—"} · ${reading.rssi} dBm"
+                            }
+                            Text("BTHome v${sensor.bthomeVersion} · ${sensor.mac} · ${sensor.rssi} dBm\n$values")
+                        },
+                        modifier = Modifier.fillMaxWidth().clickable { onToggleSensor(sensor) }
                     )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        onSelectSensor(sensor)
+                    Divider()
+                }
+            }
+            if (selectedMacs.isNotEmpty()) {
+                item { Spacer(Modifier.height(12.dp)); Text("Live sensor readings", fontSize = 18.sp, fontWeight = FontWeight.Bold) }
+                items(selectedMacs, key = { "reading_$it" }) { mac ->
+                    val reading = readings[mac]
+                    if (reading != null) {
+                        Card(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                            Column(Modifier.padding(14.dp)) {
+                                Text(reading.name, fontWeight = FontWeight.Bold)
+                                Text(reading.mac, color = Color.Gray, fontSize = 12.sp)
+                                Text("${reading.temperature?.let { "%.1f °C".format(it) } ?: "— °C"}   " +
+                                    "${reading.humidity?.let { "%.1f %%".format(it) } ?: "— %"}",
+                                    fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                                Text("Battery: ${reading.battery?.let { "$it %" } ?: "—"}   " +
+                                    "Voltage: ${reading.voltage?.let { "%.3f V".format(it) } ?: "—"}   RSSI: ${reading.rssi} dBm",
+                                    fontSize = 12.sp)
+                                Text(if (reading.lastSeen > 0) "Last received: ${Date(reading.lastSeen)}" else "Waiting for first packet…", color = Color.Gray, fontSize = 11.sp)
+                                if (reading.diagnostic.isNotBlank()) Text(reading.diagnostic, fontSize = 11.sp)
+                            }
+                        }
                     }
-            )
-
-            Divider()
-        }
-    }
-}
-
-@Composable
-private fun SelectedSensorScreen(
-    selectedName: String,
-    selectedMac: String,
-    temperature: Float?,
-    humidity: Float?,
-    battery: Int?,
-    voltage: Float?,
-    rssi: Int,
-    payloadHex: String,
-    diagnosticText: String,
-    onChangeSensor: () -> Unit
-) {
-    Text(
-        text = "Selected: $selectedName",
-        fontSize = 16.sp,
-        fontWeight = FontWeight.Medium
-    )
-
-    Text(
-        text = selectedMac,
-        fontSize = 14.sp,
-        color = Color.DarkGray
-    )
-
-    Spacer(modifier = Modifier.height(16.dp))
-
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp),
-        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Text(
-                text = temperature?.let {
-                    String.format(Locale.getDefault(), "%.1f °C", it)
-                } ?: "— °C",
-                fontSize = 58.sp,
-                fontWeight = FontWeight.Black,
-                color = Color(0xFFE91E63)
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Text(
-                text = humidity?.let {
-                    String.format(Locale.getDefault(), "%.1f %%", it)
-                } ?: "— %",
-                fontSize = 36.sp,
-                fontWeight = FontWeight.Medium,
-                color = Color(0xFF2196F3)
-            )
-
-            Spacer(modifier = Modifier.height(20.dp))
-
-            Text(
-                text = "Signal: $rssi dBm",
-                fontSize = 14.sp,
-                color = Color.DarkGray
-            )
-
-            battery?.let {
-                Text(
-                    text = "Battery: $it %",
-                    fontSize = 14.sp,
-                    color = Color.DarkGray
-                )
+                }
             }
-
-            voltage?.let {
-                Text(
-                    text = String.format(
-                        Locale.getDefault(),
-                        "Battery voltage: %.3f V",
-                        it
-                    ),
-                    fontSize = 14.sp,
-                    color = Color.DarkGray
-                )
+            if (sensors.isEmpty()) {
+                item { Text("No unencrypted BTHome v1/v2 sensors found yet.", color = Color.Gray) }
             }
         }
-    }
-
-    Spacer(modifier = Modifier.height(16.dp))
-
-    if (diagnosticText.isNotEmpty()) {
-        Text(
-            text = diagnosticText,
-            fontSize = 13.sp,
-            color = Color.DarkGray
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-    }
-
-    Text(
-        text = "BTHome payload:",
-        fontSize = 12.sp,
-        color = Color.Gray
-    )
-
-    Text(
-        text = payloadHex,
-        fontSize = 12.sp,
-        color = Color.Gray
-    )
-
-    Spacer(modifier = Modifier.height(20.dp))
-
-    Button(onClick = onChangeSensor) {
-        Text("Change sensor")
     }
 }
